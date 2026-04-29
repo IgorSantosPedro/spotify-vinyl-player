@@ -41,6 +41,7 @@ interface SDKPlayer {
   nextTrack(): Promise<void>
   previousTrack(): Promise<void>
   setVolume(vol: number): Promise<void>
+  activateElement(): void
 }
 
 declare global {
@@ -137,9 +138,7 @@ export function useSpotify() {
       const { device_id } = data as { device_id: string }
       deviceIdRef.current = device_id
       sdkActiveRef.current = true
-      // Não chamamos transferPlayback aqui — ele re-dispara em reconexões e
-      // chamá-lo com play:false pausaria a música em andamento.
-      // O device_id é passado explicitamente nos comandos de play.
+      volumeInitialized.current = true // impede fetchPlayback de sobrescrever volume ao reconectar
       setTimeout(() => setLoading(false), 1200)
     })
 
@@ -243,7 +242,10 @@ export function useSpotify() {
 
   // ── Controls ──────────────────────────────────────────────────────────────
 
+  const activate = () => playerRef.current?.activateElement?.()
+
   const togglePlay = useCallback(async () => {
+    activate()
     try {
       if (playerRef.current && sdkActiveRef.current) {
         await playerRef.current.togglePlay()
@@ -257,6 +259,7 @@ export function useSpotify() {
   }, [playback, fetchPlayback])
 
   const next = useCallback(async () => {
+    activate()
     try {
       if (playerRef.current && sdkActiveRef.current) {
         await playerRef.current.nextTrack()
@@ -268,6 +271,7 @@ export function useSpotify() {
   }, [refreshQueue])
 
   const prev = useCallback(async () => {
+    activate()
     try {
       if (playerRef.current && sdkActiveRef.current) {
         await playerRef.current.previousTrack()
@@ -278,6 +282,7 @@ export function useSpotify() {
   }, [])
 
   const changeVolume = useCallback(async (vol: number) => {
+    activate()
     setVolume_(vol)
     try {
       if (playerRef.current && sdkActiveRef.current) {
@@ -289,6 +294,7 @@ export function useSpotify() {
   }, [])
 
   const playTrack = useCallback(async (track: SpotifyTrack) => {
+    activate()
     try {
       await play({ uris: [track.uri] }, deviceIdRef.current ?? undefined)
       refreshQueue()
@@ -296,6 +302,7 @@ export function useSpotify() {
   }, [refreshQueue])
 
   const playFromQueue = useCallback(async (track: SpotifyTrack, remaining: SpotifyTrack[]) => {
+    activate()
     try {
       await play({ uris: [track.uri, ...remaining.map(t => t.uri)] }, deviceIdRef.current ?? undefined)
       refreshQueue()
@@ -303,6 +310,7 @@ export function useSpotify() {
   }, [refreshQueue])
 
   const playFromContext = useCallback(async (contextUri: string, position: number) => {
+    activate()
     try {
       await play({ context_uri: contextUri, offset: { position } }, deviceIdRef.current ?? undefined)
       refreshQueue()
