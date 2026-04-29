@@ -41,6 +41,7 @@ interface SDKPlayer {
   nextTrack(): Promise<void>
   previousTrack(): Promise<void>
   setVolume(vol: number): Promise<void>
+  getCurrentState(): Promise<SDKState | null>
   activateElement(): void
 }
 
@@ -122,6 +123,20 @@ export function useSpotify() {
     return () => clearInterval(id)
   }, [])
 
+  // ── Volume keepalive (re-apply volume via SDK every 3s) ───────────────────
+
+  useEffect(() => {
+    const id = setInterval(async () => {
+      if (!playerRef.current || !sdkActiveRef.current) return
+      try {
+        const state = await playerRef.current.getCurrentState()
+        if (!state) return
+        await playerRef.current.setVolume(volumeRef.current / 100)
+      } catch { /* ignore */ }
+    }, 3000)
+    return () => clearInterval(id)
+  }, [])
+
   // ── SDK init ──────────────────────────────────────────────────────────────
 
   const initSDK = useCallback(async () => {
@@ -179,6 +194,10 @@ export function useSpotify() {
 
     player.addListener('initialization_error', () => { sdkActiveRef.current = false; setLoading(false) })
     player.addListener('authentication_error', () => { sdkActiveRef.current = false })
+    player.addListener('playback_error', (data) => {
+      const { message } = data as { message: string }
+      console.error('Spotify playback_error:', message)
+    })
 
     await player.connect()
     playerRef.current = player
