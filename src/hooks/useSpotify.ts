@@ -97,11 +97,12 @@ export function useSpotify() {
   const sdkActiveRef = useRef(false)
   const volumeInitialized = useRef(false)
 
-  // Tracks the real position+timestamp from last SDK event, for smooth progress
+  // Tracks real position+timestamp from last SDK event for smooth progress
   const sdkProgressRef = useRef({ position: 0, ts: 0, playing: false })
 
-  // Debounce timer for player_state_changed
+  // Debounce timer and last known track ID for player_state_changed
   const stateDebounceRef = useRef<ReturnType<typeof setTimeout> | null>(null)
+  const currentTrackIdRef = useRef<string>('')
 
   const setVolume_ = (v: number) => {
     setVolumeState(v)
@@ -150,14 +151,25 @@ export function useSpotify() {
       const state = data as SDKState | null
       if (!state) return
 
-      // Pequeno debounce para ignorar estados intermediários de carregamento
+      const newId = state.track_window.current_track.id
+      const isTrackChange = newId !== currentTrackIdRef.current
+      // Troca de faixa: debounce longo para Spotify terminar os estados intermediários.
+      // Play/pause na mesma faixa: quase imediato.
+      const debounceMs = isTrackChange ? 2000 : 50
+
       if (stateDebounceRef.current) clearTimeout(stateDebounceRef.current)
       stateDebounceRef.current = setTimeout(() => {
+        const wasTrackChange = newId !== currentTrackIdRef.current
+        currentTrackIdRef.current = newId
         sdkProgressRef.current = { position: state.position, ts: Date.now(), playing: !state.paused }
         setPlayback(sdkToPlayback(state, volumeRef.current))
+        // SDK reseta o volume ao trocar de faixa — reaplicar
+        if (wasTrackChange) {
+          playerRef.current?.setVolume(volumeRef.current / 100).catch(() => {})
+        }
         setLoading(false)
         setError(null)
-      }, 120)
+      }, debounceMs)
     })
 
     player.addListener('account_error', () => {
@@ -213,7 +225,7 @@ export function useSpotify() {
   }, [])
 
   useEffect(() => {
-    setRepeatMode('off').catch(() => {})
+    setRepeatMode('context').catch(() => {})
     Promise.all([fetchPlayback(), fetchQueue()]).finally(() => {
       if (!sdkActiveRef.current) setLoading(false)
     })
