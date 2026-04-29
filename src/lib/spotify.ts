@@ -179,8 +179,13 @@ export interface SpotifyPlaylist {
 
 export const getPlayback = () => api<PlaybackState>('/me/player?additional_types=track')
 
-export const play = (body?: object) =>
-  api('/me/player/play', { method: 'PUT', body: body ? JSON.stringify(body) : undefined })
+export const play = (body?: object, deviceId?: string) => {
+  const path = deviceId ? `/me/player/play?device_id=${deviceId}` : '/me/player/play'
+  return api(path, { method: 'PUT', body: body ? JSON.stringify(body) : undefined })
+}
+
+export const transferPlayback = (deviceId: string) =>
+  api('/me/player', { method: 'PUT', body: JSON.stringify({ device_ids: [deviceId], play: false }) })
 
 export const pause = () => api('/me/player/pause', { method: 'PUT' })
 
