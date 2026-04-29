@@ -9,7 +9,6 @@ import {
   setVolume,
   getPlaylists,
   setRepeatMode,
-  transferPlayback,
   type PlaybackState,
   type SpotifyPlaylist,
   type SpotifyTrack,
@@ -69,7 +68,7 @@ function sdkToPlayback(state: SDKState, vol: number): PlaybackState {
       id: t.id,
       uri: t.uri,
       name: t.name,
-      duration_ms: t.duration_ms,
+      duration_ms: t.duration_ms ?? 0,
       artists: t.artists.map(a => ({ id: a.uri.split(':')[2] ?? '', name: a.name })),
       album: {
         id: t.album.uri.split(':')[2] ?? '',
@@ -98,10 +97,28 @@ export function useSpotify() {
   const sdkActiveRef = useRef(false)
   const volumeInitialized = useRef(false)
 
+  // Tracks the real position+timestamp from last SDK event, for smooth progress
+  const sdkProgressRef = useRef({ position: 0, ts: 0, playing: false })
+
+  // Debounce timer for player_state_changed
+  const stateDebounceRef = useRef<ReturnType<typeof setTimeout> | null>(null)
+
   const setVolume_ = (v: number) => {
     setVolumeState(v)
     volumeRef.current = v
   }
+
+  // ── Progress timer (advances progress_ms between SDK events) ─────────────
+
+  useEffect(() => {
+    const id = setInterval(() => {
+      if (!sdkProgressRef.current.playing) return
+      const elapsed = Date.now() - sdkProgressRef.current.ts
+      const pos = sdkProgressRef.current.position + elapsed
+      setPlayback(p => p?.is_playing ? { ...p, progress_ms: pos } : p)
+    }, 500)
+    return () => clearInterval(id)
+  }, [])
 
   // ── SDK init ──────────────────────────────────────────────────────────────
 
@@ -115,13 +132,14 @@ export function useSpotify() {
       volume: volumeRef.current / 100,
     })
 
-    player.addListener('ready', async (data) => {
+    player.addListener('ready', (data) => {
       const { device_id } = data as { device_id: string }
       deviceIdRef.current = device_id
       sdkActiveRef.current = true
-      await transferPlayback(device_id).catch(() => {})
-      // Se nada estiver tocando, o state_changed não dispara — remove o loading
-      setTimeout(() => setLoading(false), 1500)
+      // Não chamamos transferPlayback aqui — ele re-dispara em reconexões e
+      // chamá-lo com play:false pausaria a música em andamento.
+      // O device_id é passado explicitamente nos comandos de play.
+      setTimeout(() => setLoading(false), 1200)
     })
 
     player.addListener('not_ready', () => {
@@ -131,9 +149,15 @@ export function useSpotify() {
     player.addListener('player_state_changed', (data) => {
       const state = data as SDKState | null
       if (!state) return
-      setPlayback(sdkToPlayback(state, volumeRef.current))
-      setLoading(false)
-      setError(null)
+
+      // Pequeno debounce para ignorar estados intermediários de carregamento
+      if (stateDebounceRef.current) clearTimeout(stateDebounceRef.current)
+      stateDebounceRef.current = setTimeout(() => {
+        sdkProgressRef.current = { position: state.position, ts: Date.now(), playing: !state.paused }
+        setPlayback(sdkToPlayback(state, volumeRef.current))
+        setLoading(false)
+        setError(null)
+      }, 120)
     })
 
     player.addListener('account_error', () => {
@@ -142,7 +166,7 @@ export function useSpotify() {
       setLoading(false)
     })
 
-    player.addListener('initialization_error', () => { sdkActiveRef.current = false })
+    player.addListener('initialization_error', () => { sdkActiveRef.current = false; setLoading(false) })
     player.addListener('authentication_error', () => { sdkActiveRef.current = false })
 
     await player.connect()
@@ -158,7 +182,7 @@ export function useSpotify() {
     return () => { playerRef.current?.disconnect() }
   }, [initSDK])
 
-  // ── API polling (fila + fallback de estado) ───────────────────────────────
+  // ── API polling (fila + fallback sem SDK) ─────────────────────────────────
 
   const fetchQueue = useCallback(async () => {
     try {
@@ -201,9 +225,9 @@ export function useSpotify() {
     getPlaylists().then(setPlaylists).catch(() => {})
   }, [])
 
-  const refresh = useCallback(() => {
-    setTimeout(() => { fetchPlayback(); fetchQueue() }, 600)
-  }, [fetchPlayback, fetchQueue])
+  const refreshQueue = useCallback(() => {
+    setTimeout(fetchQueue, 800)
+  }, [fetchQueue])
 
   // ── Controls ──────────────────────────────────────────────────────────────
 
@@ -224,22 +248,22 @@ export function useSpotify() {
     try {
       if (playerRef.current && sdkActiveRef.current) {
         await playerRef.current.nextTrack()
-        setTimeout(fetchQueue, 800)
+        refreshQueue()
       } else {
-        await skipNext(); refresh()
+        await skipNext(); refreshQueue()
       }
     } catch (e) { if (e instanceof Error) setError(e.message) }
-  }, [refresh, fetchQueue])
+  }, [refreshQueue])
 
   const prev = useCallback(async () => {
     try {
       if (playerRef.current && sdkActiveRef.current) {
         await playerRef.current.previousTrack()
       } else {
-        await skipPrev(); refresh()
+        await skipPrev()
       }
     } catch (e) { if (e instanceof Error) setError(e.message) }
-  }, [refresh])
+  }, [])
 
   const changeVolume = useCallback(async (vol: number) => {
     setVolume_(vol)
@@ -255,23 +279,23 @@ export function useSpotify() {
   const playTrack = useCallback(async (track: SpotifyTrack) => {
     try {
       await play({ uris: [track.uri] }, deviceIdRef.current ?? undefined)
-      refresh()
+      refreshQueue()
     } catch (e) { if (e instanceof Error) setError(e.message) }
-  }, [refresh])
+  }, [refreshQueue])
 
   const playFromQueue = useCallback(async (track: SpotifyTrack, remaining: SpotifyTrack[]) => {
     try {
       await play({ uris: [track.uri, ...remaining.map(t => t.uri)] }, deviceIdRef.current ?? undefined)
-      refresh()
+      refreshQueue()
     } catch (e) { if (e instanceof Error) setError(e.message) }
-  }, [refresh])
+  }, [refreshQueue])
 
   const playFromContext = useCallback(async (contextUri: string, position: number) => {
     try {
       await play({ context_uri: contextUri, offset: { position } }, deviceIdRef.current ?? undefined)
-      refresh()
+      refreshQueue()
     } catch (e) { if (e instanceof Error) setError(e.message) }
-  }, [refresh])
+  }, [refreshQueue])
 
   return {
     playback, volume, queue, playlists, loading, error,
