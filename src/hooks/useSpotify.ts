@@ -98,6 +98,7 @@ export function useSpotify() {
   const playerRef = useRef<SDKPlayer | null>(null)
   const sdkActiveRef = useRef(false)
   const volumeInitialized = useRef(false)
+  const keepAliveRef = useRef<HTMLAudioElement | null>(null)
 
   // Tracks real position+timestamp from last SDK event for smooth progress
   const sdkProgressRef = useRef({ position: 0, ts: 0, playing: false })
@@ -110,6 +111,29 @@ export function useSpotify() {
     setVolumeState(v)
     volumeRef.current = v
   }
+
+  // ── Silent audio keepalive (previne suspensão do AudioContext) ───────────
+  // O Chrome suspende o AudioContext após alguns segundos sem um gesto de áudio.
+  // Manter um <audio> silencioso em loop impede essa suspensão.
+
+  useEffect(() => {
+    const rate = 8000
+    const samples = rate // 1 segundo de silêncio
+    const buf = new ArrayBuffer(44 + samples)
+    const v = new DataView(buf)
+    const ws = (off: number, s: string) => { for (let i = 0; i < s.length; i++) v.setUint8(off + i, s.charCodeAt(i)) }
+    ws(0, 'RIFF'); v.setUint32(4, 36 + samples, true); ws(8, 'WAVE')
+    ws(12, 'fmt '); v.setUint32(16, 16, true); v.setUint16(20, 1, true); v.setUint16(22, 1, true)
+    v.setUint32(24, rate, true); v.setUint32(28, rate, true); v.setUint16(32, 1, true); v.setUint16(34, 8, true)
+    ws(36, 'data'); v.setUint32(40, samples, true)
+    for (let i = 0; i < samples; i++) v.setUint8(44 + i, 0x80) // silêncio em PCM 8-bit
+    const url = URL.createObjectURL(new Blob([buf], { type: 'audio/wav' }))
+    const audio = new Audio(url)
+    audio.loop = true
+    audio.volume = 0
+    keepAliveRef.current = audio
+    return () => { audio.pause(); URL.revokeObjectURL(url); keepAliveRef.current = null }
+  }, [])
 
   // ── Progress timer (advances progress_ms between SDK events) ─────────────
 
@@ -261,7 +285,10 @@ export function useSpotify() {
 
   // ── Controls ──────────────────────────────────────────────────────────────
 
-  const activate = () => playerRef.current?.activateElement?.()
+  const activate = () => {
+    playerRef.current?.activateElement?.()
+    keepAliveRef.current?.play().catch(() => {})
+  }
 
   const togglePlay = useCallback(async () => {
     activate()
