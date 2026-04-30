@@ -99,6 +99,7 @@ export function useSpotify() {
   const sdkActiveRef = useRef(false)
   const volumeInitialized = useRef(false)
   const keepAliveRef = useRef<HTMLAudioElement | null>(null)
+  const firstReadyRef = useRef(true)
 
   // Tracks real position+timestamp from last SDK event for smooth progress
   const sdkProgressRef = useRef({ position: 0, ts: 0, playing: false })
@@ -173,11 +174,20 @@ export function useSpotify() {
       volume: volumeRef.current / 100,
     })
 
-    player.addListener('ready', (data) => {
+    player.addListener('ready', async (data) => {
       const { device_id } = data as { device_id: string }
+      const isReconnect = !firstReadyRef.current
+      firstReadyRef.current = false
       deviceIdRef.current = device_id
       sdkActiveRef.current = true
-      volumeInitialized.current = true // impede fetchPlayback de sobrescrever volume ao reconectar
+      volumeInitialized.current = true
+
+      if (isReconnect && sdkProgressRef.current.playing) {
+        // SDK reconectou enquanto música estava tocando — retomar stream no novo device
+        await play(undefined, device_id).catch(() => {})
+        playerRef.current?.setVolume(volumeRef.current / 100).catch(() => {})
+      }
+
       setTimeout(() => setLoading(false), 1200)
     })
 
