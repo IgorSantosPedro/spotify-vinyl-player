@@ -115,18 +115,17 @@ export function useSpotify() {
     volumeRef.current = v
   }
 
-  // ── AudioContext keepalive (previne suspensão pelo Chrome) ───────────────
-  // Oscilador em 1 Hz com gain 0: sinal AC real → Chrome não detecta como silêncio.
-  // resume() periódico mantém o contexto ativo; activateElement() do SDK o retoma.
+  // ── AudioContext keepalive ────────────────────────────────────────────────
 
   useEffect(() => {
     const ctx = new AudioContext()
+    ctx.onstatechange = () => console.log('[Vinyl] AudioCtx state →', ctx.state, new Date().toISOString())
     const osc = ctx.createOscillator()
     const gain = ctx.createGain()
-    gain.gain.value = 0
+    gain.gain.value = 0.0001 // non-zero prevents Chrome from treating as silent
     osc.connect(gain)
     gain.connect(ctx.destination)
-    osc.frequency.value = 1
+    osc.frequency.value = 100
     osc.start()
     audioCtxRef.current = ctx
     const id = setInterval(() => ctx.resume().catch(() => {}), 2000)
@@ -182,8 +181,8 @@ export function useSpotify() {
       deviceIdRef.current = device_id
       sdkActiveRef.current = true
       volumeInitialized.current = true
+      console.log('[Vinyl] SDK ready', { device_id, isReconnect }, new Date().toISOString())
 
-      // Ativa o AudioContext do SDK na reconexão (funciona após primeira ativação do usuário)
       player.activateElement?.()
       audioCtxRef.current?.resume().catch(() => {})
       setError(null)
@@ -197,6 +196,7 @@ export function useSpotify() {
     })
 
     player.addListener('not_ready', () => {
+      console.error('[Vinyl] SDK not_ready', new Date().toISOString())
       sdkActiveRef.current = false
       setError('Reconectando ao Spotify…')
     })
@@ -204,6 +204,11 @@ export function useSpotify() {
     player.addListener('player_state_changed', (data) => {
       const state = data as SDKState | null
       if (!state) return
+      console.log('[Vinyl] state_changed', {
+        paused: state.paused,
+        pos: Math.round(state.position / 1000) + 's',
+        track: state.track_window.current_track.name,
+      }, new Date().toISOString())
 
       // Suprimir apenas estados de carregamento (position < 1s) dentro da janela.
       // Eventos de play/pause com position estável passam normalmente.
@@ -211,8 +216,6 @@ export function useSpotify() {
 
       const newId = state.track_window.current_track.id
       const isTrackChange = newId !== currentTrackIdRef.current
-      // Troca de faixa: debounce longo para Spotify terminar os estados intermediários.
-      // Play/pause na mesma faixa: quase imediato.
       const debounceMs = isTrackChange ? 3500 : 50
 
       if (stateDebounceRef.current) clearTimeout(stateDebounceRef.current)
@@ -221,7 +224,6 @@ export function useSpotify() {
         currentTrackIdRef.current = newId
         sdkProgressRef.current = { position: state.position, ts: Date.now(), playing: !state.paused }
         setPlayback(sdkToPlayback(state, volumeRef.current))
-        // SDK reseta o volume ao trocar de faixa — reaplicar
         if (wasTrackChange) {
           playerRef.current?.setVolume(volumeRef.current / 100).catch(() => {})
         }
@@ -231,16 +233,24 @@ export function useSpotify() {
     })
 
     player.addListener('account_error', () => {
+      console.error('[Vinyl] account_error', new Date().toISOString())
       setError('Spotify Premium necessário para reprodução no navegador.')
       sdkActiveRef.current = false
       setLoading(false)
     })
 
-    player.addListener('initialization_error', () => { sdkActiveRef.current = false; setLoading(false) })
-    player.addListener('authentication_error', () => { sdkActiveRef.current = false })
+    player.addListener('initialization_error', (data) => {
+      console.error('[Vinyl] initialization_error', data, new Date().toISOString())
+      sdkActiveRef.current = false
+      setLoading(false)
+    })
+    player.addListener('authentication_error', (data) => {
+      console.error('[Vinyl] authentication_error', data, new Date().toISOString())
+      setError('Erro de autenticação — tente relogar')
+      sdkActiveRef.current = false
+    })
     player.addListener('playback_error', (data) => {
-      const { message } = data as { message: string }
-      console.error('Spotify playback_error:', message)
+      console.error('[Vinyl] playback_error', data, new Date().toISOString())
     })
 
     await player.connect()
