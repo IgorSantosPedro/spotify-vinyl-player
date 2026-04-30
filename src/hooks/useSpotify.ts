@@ -98,7 +98,8 @@ export function useSpotify() {
   const playerRef = useRef<SDKPlayer | null>(null)
   const sdkActiveRef = useRef(false)
   const volumeInitialized = useRef(false)
-  const keepAliveRef = useRef<HTMLAudioElement | null>(null)
+  const audioCtxRef = useRef<AudioContext | null>(null)
+  const suppressStateUntilRef = useRef(0)
   const firstReadyRef = useRef(true)
 
   // Tracks real position+timestamp from last SDK event for smooth progress
@@ -113,27 +114,22 @@ export function useSpotify() {
     volumeRef.current = v
   }
 
-  // ── Silent audio keepalive (previne suspensão do AudioContext) ───────────
-  // O Chrome suspende o AudioContext após alguns segundos sem um gesto de áudio.
-  // Manter um <audio> silencioso em loop impede essa suspensão.
+  // ── AudioContext keepalive (previne suspensão pelo Chrome) ───────────────
+  // Oscilador em 1 Hz com gain 0: sinal AC real → Chrome não detecta como silêncio.
+  // resume() periódico mantém o contexto ativo; activateElement() do SDK o retoma.
 
   useEffect(() => {
-    const rate = 8000
-    const samples = rate // 1 segundo de silêncio
-    const buf = new ArrayBuffer(44 + samples)
-    const v = new DataView(buf)
-    const ws = (off: number, s: string) => { for (let i = 0; i < s.length; i++) v.setUint8(off + i, s.charCodeAt(i)) }
-    ws(0, 'RIFF'); v.setUint32(4, 36 + samples, true); ws(8, 'WAVE')
-    ws(12, 'fmt '); v.setUint32(16, 16, true); v.setUint16(20, 1, true); v.setUint16(22, 1, true)
-    v.setUint32(24, rate, true); v.setUint32(28, rate, true); v.setUint16(32, 1, true); v.setUint16(34, 8, true)
-    ws(36, 'data'); v.setUint32(40, samples, true)
-    for (let i = 0; i < samples; i++) v.setUint8(44 + i, 0x80) // silêncio em PCM 8-bit
-    const url = URL.createObjectURL(new Blob([buf], { type: 'audio/wav' }))
-    const audio = new Audio(url)
-    audio.loop = true
-    audio.volume = 0
-    keepAliveRef.current = audio
-    return () => { audio.pause(); URL.revokeObjectURL(url); keepAliveRef.current = null }
+    const ctx = new AudioContext()
+    const osc = ctx.createOscillator()
+    const gain = ctx.createGain()
+    gain.gain.value = 0
+    osc.connect(gain)
+    gain.connect(ctx.destination)
+    osc.frequency.value = 1
+    osc.start()
+    audioCtxRef.current = ctx
+    const id = setInterval(() => ctx.resume().catch(() => {}), 2000)
+    return () => { clearInterval(id); osc.stop(); ctx.close().catch(() => {}); audioCtxRef.current = null }
   }, [])
 
   // ── Progress timer (advances progress_ms between SDK events) ─────────────
@@ -148,12 +144,16 @@ export function useSpotify() {
     return () => clearInterval(id)
   }, [])
 
-  // ── Volume keepalive (re-apply volume via SDK every 3s) ───────────────────
+  // ── Volume + AudioContext keepalive (every 3s) ────────────────────────────
 
   useEffect(() => {
     const id = setInterval(async () => {
       if (!playerRef.current || !sdkActiveRef.current) return
       try {
+        // activateElement() após primeira ativação do usuário mantém o
+        // AudioContext interno do SDK acordado sem precisar de novo gesto.
+        playerRef.current.activateElement?.()
+        audioCtxRef.current?.resume().catch(() => {})
         const state = await playerRef.current.getCurrentState()
         if (!state) return
         await playerRef.current.setVolume(volumeRef.current / 100)
@@ -182,8 +182,12 @@ export function useSpotify() {
       sdkActiveRef.current = true
       volumeInitialized.current = true
 
+      // Ativa o AudioContext do SDK na reconexão (funciona após primeira ativação do usuário)
+      player.activateElement?.()
+      audioCtxRef.current?.resume().catch(() => {})
+      setError(null)
+
       if (isReconnect && sdkProgressRef.current.playing) {
-        // SDK reconectou enquanto música estava tocando — retomar stream no novo device
         await play(undefined, device_id).catch(() => {})
         playerRef.current?.setVolume(volumeRef.current / 100).catch(() => {})
       }
@@ -193,17 +197,21 @@ export function useSpotify() {
 
     player.addListener('not_ready', () => {
       sdkActiveRef.current = false
+      setError('Reconectando ao Spotify…')
     })
 
     player.addListener('player_state_changed', (data) => {
       const state = data as SDKState | null
       if (!state) return
 
+      // Ignorar eventos durante janela de supressão pós-playFromContext
+      if (Date.now() < suppressStateUntilRef.current) return
+
       const newId = state.track_window.current_track.id
       const isTrackChange = newId !== currentTrackIdRef.current
       // Troca de faixa: debounce longo para Spotify terminar os estados intermediários.
       // Play/pause na mesma faixa: quase imediato.
-      const debounceMs = isTrackChange ? 2000 : 50
+      const debounceMs = isTrackChange ? 3500 : 50
 
       if (stateDebounceRef.current) clearTimeout(stateDebounceRef.current)
       stateDebounceRef.current = setTimeout(() => {
@@ -297,7 +305,7 @@ export function useSpotify() {
 
   const activate = () => {
     playerRef.current?.activateElement?.()
-    keepAliveRef.current?.play().catch(() => {})
+    audioCtxRef.current?.resume().catch(() => {})
   }
 
   const togglePlay = useCallback(async () => {
@@ -367,9 +375,22 @@ export function useSpotify() {
 
   const playFromContext = useCallback(async (contextUri: string, position: number) => {
     activate()
+    // Suprimir eventos player_state_changed durante carregamento de contexto —
+    // o Spotify dispara múltiplos estados intermediários antes de estabilizar.
+    suppressStateUntilRef.current = Date.now() + 5000
     try {
       await play({ context_uri: contextUri, offset: { position } }, deviceIdRef.current ?? undefined)
       refreshQueue()
+      // Após a janela de supressão, buscar estado real via SDK
+      setTimeout(async () => {
+        const state = await playerRef.current?.getCurrentState()
+        if (state) {
+          currentTrackIdRef.current = state.track_window.current_track.id
+          sdkProgressRef.current = { position: state.position, ts: Date.now(), playing: !state.paused }
+          setPlayback(sdkToPlayback(state, volumeRef.current))
+          setError(null)
+        }
+      }, 5200)
     } catch (e) { if (e instanceof Error) setError(e.message) }
   }, [refreshQueue])
 
