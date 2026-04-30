@@ -9,6 +9,7 @@ import {
   setVolume,
   getPlaylists,
   setRepeatMode,
+  setShuffle,
   type PlaybackState,
   type SpotifyPlaylist,
   type SpotifyTrack,
@@ -204,8 +205,9 @@ export function useSpotify() {
       const state = data as SDKState | null
       if (!state) return
 
-      // Ignorar eventos durante janela de supressão pós-playFromContext
-      if (Date.now() < suppressStateUntilRef.current) return
+      // Suprimir apenas estados de carregamento (position < 1s) dentro da janela.
+      // Eventos de play/pause com position estável passam normalmente.
+      if (Date.now() < suppressStateUntilRef.current && state.position < 1000) return
 
       const newId = state.track_window.current_track.id
       const isTrackChange = newId !== currentTrackIdRef.current
@@ -297,6 +299,20 @@ export function useSpotify() {
     getPlaylists().then(setPlaylists).catch(() => {})
   }, [])
 
+  // MediaSession: informa ao Chrome que há mídia ativa → previne suspensão
+  useEffect(() => {
+    if (!playback?.item || !('mediaSession' in navigator)) return
+    try {
+      navigator.mediaSession.metadata = new MediaMetadata({
+        title: playback.item.name,
+        artist: playback.item.artists.map(a => a.name).join(', '),
+        album: playback.item.album.name,
+        artwork: playback.item.album.images.map(img => ({ src: img.url, sizes: '640x640', type: 'image/jpeg' })),
+      })
+      navigator.mediaSession.playbackState = playback.is_playing ? 'playing' : 'paused'
+    } catch { /* not supported */ }
+  }, [playback])
+
   const refreshQueue = useCallback(() => {
     setTimeout(fetchQueue, 800)
   }, [fetchQueue])
@@ -375,22 +391,26 @@ export function useSpotify() {
 
   const playFromContext = useCallback(async (contextUri: string, position: number) => {
     activate()
-    // Suprimir eventos player_state_changed durante carregamento de contexto —
-    // o Spotify dispara múltiplos estados intermediários antes de estabilizar.
-    suppressStateUntilRef.current = Date.now() + 5000
+    suppressStateUntilRef.current = Date.now() + 3000
     try {
-      await play({ context_uri: contextUri, offset: { position } }, deviceIdRef.current ?? undefined)
+      // Desativar shuffle antes de iniciar para evitar saltos inesperados de faixa
+      await setShuffle(false).catch(() => {})
+      await play(
+        { context_uri: contextUri, offset: { position }, position_ms: 0 },
+        deviceIdRef.current ?? undefined
+      )
       refreshQueue()
-      // Após a janela de supressão, buscar estado real via SDK
+      // Buscar estado estável após janela de supressão e reaplicar volume
       setTimeout(async () => {
         const state = await playerRef.current?.getCurrentState()
         if (state) {
           currentTrackIdRef.current = state.track_window.current_track.id
           sdkProgressRef.current = { position: state.position, ts: Date.now(), playing: !state.paused }
           setPlayback(sdkToPlayback(state, volumeRef.current))
+          playerRef.current?.setVolume(volumeRef.current / 100).catch(() => {})
           setError(null)
         }
-      }, 5200)
+      }, 3200)
     } catch (e) { if (e instanceof Error) setError(e.message) }
   }, [refreshQueue])
 

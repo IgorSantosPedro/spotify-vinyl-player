@@ -199,6 +199,9 @@ export const setVolume = (pct: number) =>
 export const setRepeatMode = (state: 'track' | 'context' | 'off') =>
   api(`/me/player/repeat?state=${state}`, { method: 'PUT' })
 
+export const setShuffle = (state: boolean) =>
+  api(`/me/player/shuffle?state=${state}`, { method: 'PUT' })
+
 export const getQueue = () =>
   api<{ currently_playing: SpotifyTrack | null; queue: SpotifyTrack[] }>('/me/player/queue')
 
